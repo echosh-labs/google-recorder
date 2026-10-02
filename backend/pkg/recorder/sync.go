@@ -1,9 +1,13 @@
 package recorder
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -64,6 +68,8 @@ type ManifestEntry struct {
 	TranscriptTextSize int64     `json:"transcript_text_size_bytes,omitempty"`
 	TranscriptJSONFile string    `json:"transcript_json_file,omitempty"`
 	TranscriptJSONSize int64     `json:"transcript_json_size_bytes,omitempty"`
+	ClassificationFile string    `json:"classification_file,omitempty"`
+	Classification     any       `json:"classification,omitempty"`
 	SyncedAt           time.Time `json:"synced_at"`
 	HasTranscript      bool      `json:"has_transcript"`
 }
@@ -174,6 +180,7 @@ type SyncItem struct {
 	TranscriptTextSize int64     `json:"transcript_text_size,omitempty"`
 	TranscriptJSONPath string    `json:"transcript_json_path,omitempty"`
 	TranscriptJSONSize int64     `json:"transcript_json_size,omitempty"`
+	ClassificationPath string    `json:"classification_path,omitempty"`
 	Skipped            bool      `json:"skipped"`
 	Status             string    `json:"status"` // "downloaded", "skipped", "error"
 	Error              string    `json:"error,omitempty"`
@@ -361,6 +368,35 @@ func (c *Client) downloadRecording(ctx context.Context, rec Recording, opts Down
 		manifestEntry.TranscriptJSONSize = int64(len(jsonData))
 	}
 
+	// 5. Intelligent Classifier Ingress Hook (:8086)
+	textForClassifier := ""
+	if transcript != nil && transcript.FullText != "" {
+		textForClassifier = transcript.FullText
+	} else if rec.Title != "" {
+		textForClassifier = rec.Title
+	}
+
+	if textForClassifier != "" {
+		targetClassification := filepath.Join(opts.OutputDir, baseName+".classification.json")
+		classRes, err := ClassifyRecording(ctx, "", textForClassifier, filepath.Base(targetAudio), targetAudio, rec)
+		if err == nil && classRes != nil {
+			classBytes, err := json.MarshalIndent(classRes, "", "  ")
+			if err == nil {
+				if err := os.WriteFile(targetClassification, classBytes, 0o644); err == nil {
+					item.ClassificationPath = targetClassification
+					manifestEntry.ClassificationFile = filepath.Base(targetClassification)
+				}
+			}
+			manifestEntry.Classification = classRes
+			domain, _ := classRes["domain"].(string)
+			subdomain, _ := classRes["subdomain"].(string)
+			secRing, _ := classRes["security_ring"].(float64)
+			log.Printf("[ClassifierIngressHook] Enriched '%s' -> Domain: %s.%s [Ring: %.0f]", rec.Title, domain, subdomain, secRing)
+		} else if err != nil {
+			log.Printf("[ClassifierIngressHook] Warning: classification skipped for '%s': %v", rec.Title, err)
+		}
+	}
+
 	// Update manifest
 	manifest.PutEntry(manifestEntry)
 	_ = manifest.Save(opts.OutputDir)
@@ -499,4 +535,62 @@ func (c *Client) Sync(ctx context.Context, opts SyncOptions, progressCb func(cur
 	report.Items = results
 
 	return report, nil
+}
+
+// ClassifyRecording invokes the Echosh Intelligent Classifier Service (:8086) on a recording.
+func ClassifyRecording(ctx context.Context, classifierURL string, text, filename, filePath string, rec Recording) (map[string]any, error) {
+	if classifierURL == "" {
+		classifierURL = os.Getenv("CLASSIFIER_API_URL")
+		if classifierURL == "" {
+			classifierURL = "http://127.0.0.1:8086"
+		}
+	}
+
+	reqPayload := map[string]any{
+		"text":        text,
+		"filename":    filename,
+		"file_path":   filePath,
+		"modality":    "audio_chronicle",
+		"use_ollama":  true,
+		"timeout_sec": 30.0,
+		"context_hints": map[string]any{
+			"source":       "google_recorder",
+			"recording_id": rec.ID,
+			"device_id":    rec.DeviceID,
+			"recorded_at":  rec.RecordedAt,
+			"duration":     rec.Duration,
+		},
+	}
+
+	bodyBytes, err := json.Marshal(reqPayload)
+	if err != nil {
+		return nil, fmt.Errorf("failed encoding classifier payload: %w", err)
+	}
+
+	endpoint := strings.TrimRight(classifierURL, "/") + "/api/v1/classify"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("failed creating classifier request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "GoogleRecorderIngress/1.0")
+
+	client := &http.Client{Timeout: 35 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed invoking classifier service at %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("classifier returned status %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	var result map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed decoding classifier response: %w", err)
+	}
+
+	return result, nil
 }

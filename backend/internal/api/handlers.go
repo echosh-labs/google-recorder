@@ -37,6 +37,8 @@ func NewServer(client *recorder.Client, syncManager *recorder.SyncManager, mcpSe
 // RegisterRoutes sets up all REST API routes and MCP endpoints on the provided mux.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	// Health & Authentication
+	mux.HandleFunc("/healthz", s.handleHealth)
+	mux.HandleFunc("/api/telemetry", s.handleHealth)
 	mux.HandleFunc("/api/v1/health", s.handleHealth)
 	mux.HandleFunc("/api/v1/auth/status", s.handleAuthStatus)
 	mux.HandleFunc("/api/v1/auth/refresh", s.handleAuthRefresh)
@@ -281,7 +283,7 @@ func (s *Server) handleRecordingSubresources(w http.ResponseWriter, r *http.Requ
 
 	recordingID := parts[0]
 
-	// 1. Single recording metadata: GET /api/v1/recordings/{id}
+	// 1. Single recording: GET /api/v1/recordings/{id} or DELETE /api/v1/recordings/{id}
 	if len(parts) == 1 {
 		if r.Method == http.MethodGet {
 			rec, err := s.client.GetRecordingInfo(r.Context(), recordingID)
@@ -290,6 +292,28 @@ func (s *Server) handleRecordingSubresources(w http.ResponseWriter, r *http.Requ
 				return
 			}
 			respondJSON(w, http.StatusOK, rec)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			dryRun := r.URL.Query().Get("dry_run") == "true"
+			if dryRun {
+				respondJSON(w, http.StatusOK, map[string]any{
+					"status":       "dry_run_success",
+					"recording_id": recordingID,
+					"deleted":      false,
+					"message":      "Dry-run delete validated. Recording was NOT removed upstream.",
+				})
+				return
+			}
+			if err := s.client.DeleteRecordings(r.Context(), []string{recordingID}); err != nil {
+				respondError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			respondJSON(w, http.StatusOK, map[string]any{
+				"status":       "deleted",
+				"recording_id": recordingID,
+				"deleted":      true,
+			})
 			return
 		}
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -317,6 +341,10 @@ func (s *Server) handleRecordingSubresources(w http.ResponseWriter, r *http.Requ
 	case "audio":
 		rangeHeader := r.Header.Get("Range")
 		_, _ = s.client.StreamAudio(r.Context(), recordingID, rangeHeader, w)
+		return
+
+	case "classify":
+		s.handleClassifyRecording(w, r, recordingID)
 		return
 
 	case "download":
@@ -576,6 +604,33 @@ func (s *Server) handleSyncCancel(w http.ResponseWriter, r *http.Request) {
 		"cancelled": cancelled,
 		"status":    "cancelling",
 	})
+}
+
+func (s *Server) handleClassifyRecording(w http.ResponseWriter, r *http.Request, recordingID string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	rec, err := s.client.GetRecordingInfo(r.Context(), recordingID)
+	if err != nil {
+		respondError(w, http.StatusNotFound, "recording not found: "+err.Error())
+		return
+	}
+
+	text := rec.Title
+	transcript, err := s.client.GetTranscript(r.Context(), recordingID)
+	if err == nil && transcript != nil && transcript.FullText != "" {
+		text = transcript.FullText
+	}
+
+	result, err := recorder.ClassifyRecording(r.Context(), "", text, rec.Title+".m4a", "", *rec)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "classification failed: "+err.Error())
+		return
+	}
+
+	respondJSON(w, http.StatusOK, result)
 }
 
 func respondJSON(w http.ResponseWriter, status int, data any) {
