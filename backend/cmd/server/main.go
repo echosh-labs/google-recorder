@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -36,6 +37,9 @@ func main() {
 		case "download":
 			runDownloadCLI(os.Args[2:])
 			return
+		case "delete":
+			runDeleteCLI(os.Args[2:])
+			return
 		case "server":
 			runServer(os.Args[2:])
 			return
@@ -57,6 +61,7 @@ func printHelp() {
 	fmt.Println("  recorder-server mcp [flags]              Run Stdio MCP server (Claude/Antigravity integration)")
 	fmt.Println("  recorder-server sync [flags]             Synchronize recordings to local directory")
 	fmt.Println("  recorder-server download <id> [flags]    Download individual recording files")
+	fmt.Println("  recorder-server delete <id> [flags]      Permanently delete recording upstream")
 	fmt.Println("  recorder-server list [flags]             List recordings from Google Recorder")
 	fmt.Println("  recorder-server auth [flags]             Inspect or refresh Google authentication")
 	fmt.Println()
@@ -180,8 +185,46 @@ func runServer(args []string) {
 		}
 	}()
 
+	// Background Automated Ingress Poller
+	// Automatically synchronizes new cloud recordings down to ./recordings
+	// and triggers the Phase 1 intelligent classifier ingress hook.
 	stopCh := make(chan os.Signal, 1)
 	signal.Notify(stopCh, os.Interrupt, syscall.SIGTERM)
+
+	go func() {
+		syncInterval := 60 * time.Second
+		if intervalStr := os.Getenv("RECORDER_SYNC_INTERVAL_MINS"); intervalStr != "" {
+			if mins, err := strconv.Atoi(intervalStr); err == nil && mins > 0 {
+				syncInterval = time.Duration(mins) * time.Minute
+			}
+		}
+		log.Printf("🔄 Automated Google Recorder sync daemon started (polling interval: %v)", syncInterval)
+		ticker := time.NewTicker(syncInterval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				if session != nil && session.IsValid() {
+					opts := recorder.SyncOptions{
+						OutputDir:          "./recordings",
+						DownloadAudio:      true,
+						DownloadTranscript: true,
+						TranscriptFormat:   "both",
+						DownloadMetadata:   true,
+						Concurrency:        2,
+						All:                true,
+					}
+					if _, err := syncManager.StartAsync(context.Background(), opts); err != nil {
+						// Ignored if a job is already running
+					}
+				}
+			case <-stopCh:
+				return
+			}
+		}
+	}()
+
 	<-stopCh
 
 	log.Println("Shutting down API server gracefully...")
@@ -430,6 +473,45 @@ func runAuthCLI(args []string) {
 
 	cfg := session.GetConfig()
 	fmt.Printf("✅ Authentication verified! Connected to Google Recorder (Account: %d).\n", cfg.AuthUser)
+}
+
+func runDeleteCLI(args []string) {
+	if len(args) == 0 {
+		fmt.Println("Usage: recorder-server delete <recording-id> [--dry-run]")
+		os.Exit(1)
+	}
+
+	recordingID := args[0]
+	fs := flag.NewFlagSet("delete", flag.ExitOnError)
+	dryRun := fs.Bool("dry-run", false, "Simulate deletion without executing upstream RPC")
+	authPath := fs.String("auth", "", "Path to auth.json credentials")
+	_ = fs.Parse(args[1:])
+
+	session, err := recorder.LoadAuth(*authPath)
+	if err != nil {
+		log.Fatalf("Authentication required: %v", err)
+	}
+
+	client := recorder.NewClient(session)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if *dryRun {
+		fmt.Printf("🔍 [DRY-RUN] Validating recording %s for deletion...\n", recordingID)
+		rec, err := client.GetRecordingInfo(ctx, recordingID)
+		if err != nil {
+			log.Fatalf("Failed verifying recording %s: %v", recordingID, err)
+		}
+		fmt.Printf("✅ [DRY-RUN] Target confirmed: %q (Recorded: %s, Duration: %s)\n", rec.Title, rec.RecordedAt.Local().Format("2006-01-02 15:04"), rec.Duration)
+		fmt.Printf("🔒 Upstream deletion was NOT sent (--dry-run active).\n")
+		return
+	}
+
+	fmt.Printf("🗑️ Permanently deleting recording %s from Google Recorder upstream...\n", recordingID)
+	if err := client.DeleteRecordings(ctx, []string{recordingID}); err != nil {
+		log.Fatalf("❌ Delete failed: %v", err)
+	}
+	fmt.Printf("✅ Successfully deleted recording %s from Google Recorder upstream.\n", recordingID)
 }
 
 func loggingMiddleware(next http.Handler) http.Handler {

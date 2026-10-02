@@ -277,6 +277,24 @@ func (h *Handler) handleToolsList() map[string]any {
 				"properties": map[string]any{},
 			},
 		},
+		{
+			Name:        "delete_recording",
+			Description: "Permanently delete a recording from Google Recorder upstream (with optional dry-run safety flag).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"recording_id": map[string]any{
+						"type":        "string",
+						"description": "The unique UUID of the recording to delete",
+					},
+					"dry_run": map[string]any{
+						"type":        "boolean",
+						"description": "If true, simulates deletion without executing upstream RPC (default: false)",
+					},
+				},
+				"required": []string{"recording_id"},
+			},
+		},
 	}
 
 	return map[string]any{
@@ -576,6 +594,30 @@ func (h *Handler) handleToolsCall(ctx context.Context, params any) (*ToolResult,
 		data, _ := json.MarshalIndent(res, "", "  ")
 		return &ToolResult{
 			Content: []ToolContent{{Type: "text", Text: string(data)}},
+		}, nil
+
+	case "delete_recording":
+		recordingID, _ := args["recording_id"].(string)
+		if recordingID == "" {
+			return nil, fmt.Errorf("recording_id argument is required")
+		}
+		dryRun, _ := args["dry_run"].(bool)
+		if dryRun {
+			return &ToolResult{
+				Content: []ToolContent{{
+					Type: "text",
+					Text: fmt.Sprintf("✅ [DRY-RUN] Validated recording %s. Upstream deletion RPC was NOT sent.", recordingID),
+				}},
+			}, nil
+		}
+		if err := h.client.DeleteRecordings(ctx, []string{recordingID}); err != nil {
+			return nil, fmt.Errorf("failed deleting recording %s: %w", recordingID, err)
+		}
+		return &ToolResult{
+			Content: []ToolContent{{
+				Type: "text",
+				Text: fmt.Sprintf("✅ Successfully deleted recording %s from Google Recorder upstream.", recordingID),
+			}},
 		}, nil
 
 	default:

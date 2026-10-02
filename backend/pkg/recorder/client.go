@@ -427,3 +427,47 @@ func formatMilliseconds(ms int64) string {
 	}
 	return fmt.Sprintf("%02d:%02d", m, s)
 }
+
+// DeleteRecordings permanently deletes one or more recordings from Google Recorder upstream.
+// It automatically resolves web UUIDs to device UUIDs if necessary.
+func (c *Client) DeleteRecordings(ctx context.Context, recordingIDs []string) error {
+	if len(recordingIDs) == 0 {
+		return errors.New("no recording IDs provided for deletion")
+	}
+
+	targetIDs := make([]string, 0, len(recordingIDs))
+	for _, id := range recordingIDs {
+		if id == "" {
+			continue
+		}
+		// Resolve recording info to obtain device UUID required by upstream RPC
+		if rec, err := c.GetRecordingInfo(ctx, id); err == nil && rec.DeviceID != "" {
+			targetIDs = append(targetIDs, rec.DeviceID)
+		} else {
+			targetIDs = append(targetIDs, id)
+		}
+	}
+
+	payload := []any{targetIDs}
+	raw, err := c.doRPC(ctx, "DeleteRecordingList", payload)
+	if err != nil {
+		return fmt.Errorf("failed deleting recordings %v: %w", targetIDs, err)
+	}
+
+	var respData []any
+	if err := json.Unmarshal(raw, &respData); err != nil {
+		return fmt.Errorf("failed parsing DeleteRecordingList response: %w", err)
+	}
+
+	if len(respData) == 0 {
+		return fmt.Errorf("empty response from DeleteRecordingList")
+	}
+
+	// Status code 1 indicates success
+	if status, ok := respData[0].(float64); ok && int(status) != 1 {
+		return fmt.Errorf("DeleteRecordingList returned non-success status: %v", status)
+	}
+
+	return nil
+}
+
