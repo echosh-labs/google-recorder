@@ -45,29 +45,9 @@ case "$1" in
 esac
 
 echo "=================================================="
-echo "    Google Recorder Studio: Backend & Frontend   "
+echo "    Google Recorder Headless API Gateway (:8091)  "
 echo "=================================================="
 
-# Function to clean up background processes on exit
-cleanup() {
-    echo ""
-    echo "Shutting down servers..."
-    kill $(jobs -p) 2>/dev/null || true
-}
-trap cleanup EXIT INT TERM
-
-# 1. Build and start Backend
-echo "[1/2] Launching Go API server (REST API & MCP)..."
 build_backend_if_needed
-"$BIN" server &
-BACKEND_PID=$!
-
-# Wait briefly for backend to initialize
-sleep 1
-
-# 2. Start Frontend
-echo "[2/2] Launching Next.js frontend on http://localhost:3000..."
-cd "$DIR/frontend"
-npm run dev
-
-wait
+echo "Launching Go recorder-server on port 8091..."
+exec "$BIN" server "$@" 

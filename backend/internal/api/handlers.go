@@ -36,6 +36,9 @@ func NewServer(client *recorder.Client, syncManager *recorder.SyncManager, mcpSe
 
 // RegisterRoutes sets up all REST API routes and MCP endpoints on the provided mux.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
+	// Root Micro-Status Dashboard
+	mux.HandleFunc("/", s.handleRoot)
+
 	// Health & Authentication
 	mux.HandleFunc("/healthz", s.handleHealth)
 	mux.HandleFunc("/api/telemetry", s.handleHealth)
@@ -56,6 +59,16 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 
 	// MCP Endpoint (Streamable HTTP JSON-RPC 2.0)
 	s.mcpServer.RegisterRoutes(mux)
+}
+
+func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(recorderRootHTML))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
